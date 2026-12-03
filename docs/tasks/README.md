@@ -16,3 +16,4 @@
 | 2026-10-21 | [Launch busy cursor](2026-10-21-launch-busy-cursor.md) | done (protocol-verified, not clicked live) |
 | 2026-10-21 | [Automatic updates option](2026-10-21-auto-update.md) | done (not run live) |
 | 2026-10-29 | [Install scripts per app](2026-10-29-install-scripts-per-app.md) | done (not clicked live) |
+| 2026-12-03 | [One-line curl install](2026-12-03-curl-install.md) | done (piped --help tested, real install not run) |

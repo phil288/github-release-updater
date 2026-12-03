@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # Installs GitHub Release Updater on Ubuntu / Debian.
 #
+#   curl -fsSL https://raw.githubusercontent.com/phil288/github-release-updater/main/scripts/install.sh | bash
+#                                              (outside a checkout: installs the latest release)
 #   scripts/install.sh                         build from source, then install the .deb
 #   scripts/install.sh --release OWNER/REPO    download the latest released .deb and install it
 #   scripts/install.sh --package FILE.deb      install an existing .deb
@@ -10,9 +12,12 @@
 #   -h, --help    show this help
 set -euo pipefail
 
-ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-MODE=source
-REPO=""
+DEFAULT_REPO="phil288/github-release-updater"
+ROOT=""
+[[ -f "${BASH_SOURCE[0]:-}" ]] && ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+# Piped from curl (no source checkout around): install the latest release.
+if [[ -f "$ROOT/Cargo.toml" && -f "$ROOT/package.json" ]]; then MODE=source; else MODE=release; fi
+REPO="$DEFAULT_REPO"
 PACKAGE=""
 SKIP_DEPS=0
 
@@ -20,7 +25,11 @@ BUILD_DEPS=(libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev buil
 
 info() { printf '\033[1;34m==>\033[0m %s\n' "$*"; }
 die() { printf '\033[1;31merror:\033[0m %s\n' "$*" >&2; exit 1; }
-usage() { sed -n '2,11p' "$0" | sed 's/^# \{0,1\}//'; exit "${1:-0}"; }
+usage() {
+  if [[ -f "${BASH_SOURCE[0]:-}" ]]; then sed -n '2,13p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+  else echo "usage: install.sh [--release OWNER/REPO | --package FILE.deb] [--skip-deps]"; fi
+  exit "${1:-0}"
+}
 
 while [[ $# -gt 0 ]]; do
   case "$1" in

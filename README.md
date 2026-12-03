@@ -65,6 +65,14 @@ with the OS's own package tools, after you approve.
 
 ## Install
 
+**Ubuntu / Debian, one line** (downloads the latest `.deb`, checks its SHA-256, installs it with apt):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/phil288/github-release-updater/main/scripts/install.sh | bash
+```
+
+Or by hand:
+
 | OS | Get it |
 |---|---|
 | **Ubuntu 22.04+ / Debian** (x64) | Download `gh-release-updater_<version>_amd64.deb` from the [latest release](https://github.com/phil288/github-release-updater/releases/latest), then `sudo apt install ./gh-release-updater_*_amd64.deb` |
