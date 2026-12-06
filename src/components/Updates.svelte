@@ -1,6 +1,7 @@
 <script lang="ts">
   import { api, errorText, formatBytes } from "../lib/api";
-  import { emptyProgress, store, type InstallProgress } from "../lib/store.svelte";
+  import { trackInstall } from "../lib/install";
+  import { store, type InstallProgress } from "../lib/store.svelte";
   import type { CheckResult, UpdateInfo } from "../lib/types";
 
   let error = $state<string | null>(null);
@@ -25,38 +26,10 @@
     }
   }
 
-  async function install(u: UpdateInfo): Promise<InstallProgress["stage"]> {
+  function install(u: UpdateInfo): Promise<InstallProgress["stage"]> {
     error = null;
-    const p = emptyProgress();
-    p.log.push(u.asset ? `Downloading ${u.asset.name}…` : `Running install script ${u.install_script}…`);
-    store.progress[u.app_id] = p;
-    try {
-      const report = await api.installUpdate(u.app_id);
-      const live = store.progress[u.app_id];
-      switch (report.outcome.kind) {
-        case "installed":
-        case "installed_reboot_required":
-          live.stage = "done";
-          live.message =
-            `${u.app_name} ${report.tag} installed` +
-            (report.outcome.kind === "installed_reboot_required" ? " — restart required." : ".");
-          break;
-        case "cancelled":
-          live.stage = "cancelled";
-          live.message = "Installation cancelled.";
-          break;
-        case "failed":
-          live.stage = "failed";
-          live.message = report.outcome.message;
-          break;
-      }
-      store.settings = await api.getSettings();
-    } catch (e) {
-      const live = store.progress[u.app_id];
-      live.stage = "failed";
-      live.message = errorText(e);
-    }
-    return store.progress[u.app_id].stage;
+    const first = u.asset ? `Downloading ${u.asset.name}…` : `Running install script ${u.install_script}…`;
+    return trackInstall(u.app_id, u.app_name, first, () => api.installUpdate(u.app_id));
   }
 
   // Installs every pending update one after another (the backend allows only one

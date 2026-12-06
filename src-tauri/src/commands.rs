@@ -97,6 +97,55 @@ pub async fn install_update(app: AppHandle, app_id: Uuid) -> CmdResult<InstallRe
     install_pending(&app, app_id, false).await
 }
 
+/// Why a check result cannot be installed, for the user.
+fn unavailable_reason(app_name: &str, result: &CheckResult) -> String {
+    match result {
+        CheckResult::UpToDate { tag } => format!("{app_name} {tag} is already installed."),
+        CheckResult::NoMatchingAsset { tag, .. } => {
+            format!("The newest release {tag} has no package for this system yet; try again later.")
+        }
+        CheckResult::NoRelease => format!("{app_name} has no published release."),
+        CheckResult::Skipped { tag } => format!("{tag} is skipped; undo the skip in the app's settings to install it."),
+        CheckResult::Error { message } => message.clone(),
+        CheckResult::Available(_) => "This update is no longer available; run a new check.".to_string(),
+    }
+}
+
+/// Installs the latest release of a tracked app right away, without waiting for
+/// a scheduled check: used to install an app that is not on this machine yet
+/// (e.g. just after adding it). The app is re-enabled if an uninstall disabled it.
+#[tauri::command]
+pub async fn install_app(app: AppHandle, app_id: Uuid) -> CmdResult<InstallReport> {
+    let state = app.state::<AppState>();
+    let tracked = state.settings().app(app_id).cloned().ok_or("Unknown app.")?;
+    if state.installing.lock().unwrap().is_some() {
+        return Err("Another installation is in progress.".into());
+    }
+    let result = check::check_app(&state.client, &tracked, Platform::current()).await;
+    let CheckResult::Available(update) = &result else {
+        let reason = unavailable_reason(tracked.display_name(), &result);
+        state.results.lock().unwrap().insert(app_id, result);
+        emit_status(&app);
+        return Err(reason);
+    };
+    state.pending.lock().unwrap().insert(app_id, (**update).clone());
+    state.results.lock().unwrap().insert(app_id, result.clone());
+    emit_status(&app);
+
+    let report = install_pending(&app, app_id, false).await?;
+    if matches!(report.outcome, Outcome::Installed | Outcome::InstalledRebootRequired) && !tracked.enabled {
+        let mut s = state.settings();
+        if let Some(a) = s.app_mut(app_id) {
+            a.enabled = true;
+        }
+        if let Err(e) = state.save_settings(s) {
+            eprintln!("could not re-enable {} after install: {e}", tracked.repo);
+        }
+        emit_status(&app);
+    }
+    Ok(report)
+}
+
 /// Installs the pending update of `app_id`. With `wait`, queues behind a
 /// running installation instead of failing (automatic installs).
 pub(crate) async fn install_pending(app: &AppHandle, app_id: Uuid, wait: bool) -> CmdResult<InstallReport> {
@@ -135,13 +184,7 @@ pub(crate) async fn install_pending(app: &AppHandle, app_id: Uuid, wait: bool) -
         }
         other => {
             // Installed elsewhere meanwhile, skipped, or the newest release lacks a package.
-            let reason = match &other {
-                CheckResult::UpToDate { tag } => format!("{} {tag} is already installed.", update.app_name),
-                CheckResult::NoMatchingAsset { tag, .. } => {
-                    format!("The newest release {tag} has no package for this system yet; try again later.")
-                }
-                _ => "This update is no longer available; run a new check.".to_string(),
-            };
+            let reason = unavailable_reason(&update.app_name, &other);
             state.pending.lock().unwrap().remove(&app_id);
             state.results.lock().unwrap().insert(app_id, other);
             emit_status(app);

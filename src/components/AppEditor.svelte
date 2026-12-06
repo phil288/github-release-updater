@@ -7,7 +7,7 @@
   let { app, isNew, onsave, oncancel }: {
     app: TrackedApp;
     isNew: boolean;
-    onsave: (app: TrackedApp) => void;
+    onsave: (app: TrackedApp, install: boolean) => void;
     oncancel: () => void;
   } = $props();
 
@@ -76,6 +76,11 @@
   }
 
   const os = $derived(store.platform?.os ?? "linux");
+
+  // A new app that is not on this machine yet can be installed straight from its latest release.
+  const canInstall = $derived(
+    isNew && draft.installed_version.trim() === "" && !!preview && !!(preview.selected || preview.install_script),
+  );
 
   // Show the asset selection right away for new apps.
   onMount(() => {
@@ -155,7 +160,17 @@
   </div>
 
   <div class="row" style="margin-top: 12px">
-    <button class="primary" onclick={() => onsave(build())}>{isNew ? "Add application" : "Save"}</button>
+    {#if canInstall}
+      <button
+        class="primary"
+        onclick={() => onsave(build(), true)}
+        disabled={!!store.status?.installing}
+        title="Add, then download and install the latest release now"
+      >
+        Add and install {preview?.tag}
+      </button>
+    {/if}
+    <button class:primary={!canInstall} onclick={() => onsave(build(), false)}>{isNew ? "Add application" : "Save"}</button>
     <button onclick={oncancel}>Cancel</button>
   </div>
 </div>

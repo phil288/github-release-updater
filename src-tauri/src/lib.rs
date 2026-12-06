@@ -338,6 +338,7 @@ pub fn run() {
             commands::get_status,
             commands::check_now,
             commands::install_update,
+            commands::install_app,
             commands::skip_version,
             commands::uninstall_app,
             commands::export_backup,

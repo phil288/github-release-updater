@@ -2,6 +2,7 @@
   import { api, errorText } from "../lib/api";
   import { emptyProgress, store } from "../lib/store.svelte";
   import type { AppsView, TrackedApp } from "../lib/types";
+  import { installLatest } from "../lib/install";
   import AppEditor from "./AppEditor.svelte";
 
   let repoInput = $state("");
@@ -41,12 +42,21 @@
     }
   }
 
-  async function saveApp(app: TrackedApp) {
+  async function saveApp(app: TrackedApp, install: boolean) {
     const apps = store.settings!.apps.slice();
     const i = apps.findIndex((a) => a.id === app.id);
     if (i >= 0) apps[i] = app;
     else apps.push(app);
-    if (await persist(apps)) editing = null;
+    if (!(await persist(apps))) return;
+    editing = null;
+    if (install) installLatest(app.id, displayName(app));
+  }
+
+  const displayName = (app: TrackedApp) => app.name || app.repo.split("/")[1];
+
+  // Not installed (or not detected): offer the latest release.
+  function canInstall(app: TrackedApp) {
+    return !app.installed_version;
   }
 
   async function remove(app: TrackedApp) {
@@ -61,6 +71,8 @@
   // Result of the last uninstall per app: message plus the package manager output.
   let uninstallResult = $state<Record<string, { ok: boolean; message: string; log: string[] }>>({});
   const elevation = $derived(store.platform?.os === "windows" ? "UAC" : "password");
+  // Installs also set `status.installing`; only an uninstall started here shows its progress on this page.
+  let uninstalling = $state<string | null>(null);
 
   function canUninstall(app: TrackedApp) {
     return !!app.installed_version && (store.platform?.os === "windows" || !!app.package_name);
@@ -73,6 +85,7 @@
     delete uninstallResult[app.id];
     // Package manager output arrives as install-progress log events (see App.svelte).
     store.progress[app.id] = emptyProgress();
+    uninstalling = app.id;
     let ok = false;
     let message: string;
     try {
@@ -95,6 +108,7 @@
     } catch (e) {
       message = errorText(e);
     }
+    uninstalling = null;
     uninstallResult[app.id] = { ok, message, log: store.progress[app.id]?.log ?? [] };
     delete store.progress[app.id];
     store.settings = await api.getSettings();
@@ -150,6 +164,7 @@
   <div class:app-grid={view === "cards"}>
   {#each store.settings?.apps ?? [] as app (app.id)}
     {@const running = store.status?.installing === app.id}
+    {@const removing = uninstalling === app.id}
     {@const live = store.progress[app.id]}
     {@const done = uninstallResult[app.id]}
     <div class="card row" class:app-card={view === "cards"}>
@@ -164,20 +179,30 @@
       </div>
       <label class="check small"><input type="checkbox" checked={app.enabled} onchange={() => toggle(app)} /> Enabled</label>
       <button onclick={() => edit(app)} disabled={running}>Edit</button>
-      {#if canUninstall(app) || running}
+      {#if canInstall(app) && !running}
+        <button
+          class="primary"
+          onclick={() => installLatest(app.id, displayName(app))}
+          disabled={!!store.status?.installing}
+          title="Download and install the latest release now"
+        >
+          Install
+        </button>
+      {/if}
+      {#if canUninstall(app) || removing}
         <button
           class="danger"
           onclick={() => uninstall(app)}
           disabled={!!store.status?.installing}
           title="Remove the installed software from this computer"
         >
-          {running ? "Uninstalling…" : "Uninstall"}
+          {removing ? "Uninstalling…" : "Uninstall"}
         </button>
       {/if}
       <button class="danger" onclick={() => remove(app)} disabled={running} title="Stop tracking; installed software is kept">
         Remove
       </button>
-      {#if running}
+      {#if removing}
         <div style="flex-basis: 100%">
           <div class="small">Uninstalling — approve the {elevation} prompt…</div>
           <progress></progress>

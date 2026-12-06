@@ -23,6 +23,7 @@ export const api = {
   getStatus: () => invoke<Status>("get_status"),
   checkNow: () => invoke<Status>("check_now"),
   installUpdate: (appId: string) => invoke<InstallReport>("install_update", { appId }),
+  installApp: (appId: string) => invoke<InstallReport>("install_app", { appId }),
   skipVersion: (appId: string) => invoke<void>("skip_version", { appId }),
   uninstallApp: (appId: string) => invoke<Outcome>("uninstall_app", { appId }),
   exportBackup: () => invoke<string | null>("export_backup"),

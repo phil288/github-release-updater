@@ -35,6 +35,8 @@ with the OS's own package tools, after you approve.
 
 - **Watch any public repository.** Paste `owner/name` or a release URL. Checks every 6 hours
   (configurable) and on demand.
+- **Install new apps too.** Add a repository you have not installed yet (e.g. `upscayl/upscayl`)
+  and click *Add and install* to get its latest release right away; it is then kept up to date.
 - **Picks the right file.** Matches your OS and CPU (`x86_64`/`amd64`/`x64`, `aarch64`/`arm64`,
   `x86`/`i386`) and skips `-cli`, `-portable` and other-architecture assets. A per-app regex
   overrides the choice.
@@ -85,7 +87,8 @@ see [docs/development.md](docs/development.md).
 
 1. Open the app from the tray and go to **Applications**.
 2. Add a repository, e.g. `localsend/localsend` or `https://github.com/jgraph/drawio-desktop`.
-   The app detects the installed version when it can.
+   The app detects the installed version when it can. If it is not installed yet, click *Add and install*
+   (or *Install* on its card later).
 3. When a new release appears, you get a notification and the **Updates** page opens.
    Click **Install**, or **Skip this version**.
 

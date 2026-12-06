@@ -17,3 +17,4 @@
 | 2026-10-21 | [Automatic updates option](2026-10-21-auto-update.md) | done (not run live) |
 | 2026-10-29 | [Install scripts per app](2026-10-29-install-scripts-per-app.md) | done (not clicked live) |
 | 2026-12-03 | [One-line curl install](2026-12-03-curl-install.md) | done (piped --help tested, real install not run) |
+| 2026-12-06 | [Install from releases](2026-12-06-install-from-releases.md) | done (mocked UI; real install not run) |
