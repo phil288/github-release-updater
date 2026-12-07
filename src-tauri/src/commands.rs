@@ -2,6 +2,7 @@
 
 use crate::state::{self, AppState, Status};
 use crate::{apply_autostart, emit_status, notify, run_check};
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, Manager, State};
@@ -12,7 +13,9 @@ use updater_core::b2::{B2Config, RemoteBackup, TestReport};
 use updater_core::backup::{self, ImportMode};
 use updater_core::check::{self, CheckResult, InstallReport, Preview, Progress};
 use updater_core::config::{Settings, TrackedApp};
+use updater_core::installed::Manifest;
 use updater_core::installer::{self, Outcome};
+use updater_core::source::{self, BuildPlan};
 use updater_core::{detect, version};
 use uuid::Uuid;
 
@@ -38,13 +41,13 @@ pub fn save_settings(app: AppHandle, state: State<'_, AppState>, settings: Setti
 
 /// Creates a tracked app from user input and fills in what can be detected.
 #[tauri::command]
-pub async fn new_app(repo: String) -> CmdResult<TrackedApp> {
+pub async fn new_app(state: State<'_, AppState>, repo: String) -> CmdResult<TrackedApp> {
     let mut app = TrackedApp::new(&repo).map_err(err)?;
     if cfg!(target_os = "linux") {
         // Most projects name their Debian package after the repository.
         app.package_name = Some(app.display_name().to_ascii_lowercase());
     }
-    app.installed_version = detect::installed_version(&app).await;
+    app.installed_version = detect::installed_version(&app, Some(&state.paths.installs)).await;
     if app.installed_version.is_none() && cfg!(target_os = "linux") {
         app.package_name = None;
     }
@@ -57,8 +60,47 @@ pub async fn preview_app(state: State<'_, AppState>, app: TrackedApp) -> CmdResu
 }
 
 #[tauri::command]
-pub async fn detect_installed(app: TrackedApp) -> Option<String> {
-    detect::installed_version(&app).await
+pub async fn detect_installed(state: State<'_, AppState>, app: TrackedApp) -> CmdResult<Option<String>> {
+    Ok(detect::installed_version(&app, Some(&state.paths.installs)).await)
+}
+
+/// Install manifests of the tracked apps (what was installed where, by this app).
+#[tauri::command]
+pub fn get_manifests(state: State<'_, AppState>) -> HashMap<Uuid, Manifest> {
+    state
+        .settings()
+        .apps
+        .iter()
+        .filter_map(|a| Manifest::load(&state.paths.installs, a.id).map(|m| (a.id, m)))
+        .collect()
+}
+
+/// Downloads the source of a pending source-build update and returns the
+/// exact build commands for the user to confirm. Nothing from the repository
+/// runs here.
+#[tauri::command]
+pub async fn prepare_source_build(app: AppHandle, app_id: Uuid) -> CmdResult<BuildPlan> {
+    let state = app.state::<AppState>();
+    let tracked = state.settings().app(app_id).cloned().ok_or("Unknown app.")?;
+    let result = check::check_app(&state.client, &tracked, Platform::current()).await;
+    let CheckResult::Available(update) = &result else {
+        return Err(unavailable_reason(tracked.display_name(), &result));
+    };
+    let src = update
+        .source
+        .clone()
+        .ok_or("This app installs from a release package; no build is needed.")?;
+    state.pending.lock().unwrap().insert(app_id, (**update).clone());
+    state.results.lock().unwrap().insert(app_id, result.clone());
+    emit_status(&app);
+    let dirs = installer::UserDirs::detect().map_err(err)?;
+    let handle = app.clone();
+    let log = move |line: String| {
+        let _ = handle.emit("install-progress", ProgressEvent { app_id, progress: Progress::Log { line } });
+    };
+    let plan = source::prepare(&tracked, &src, &state.paths.cache, &dirs, log).await.map_err(err)?;
+    state.plans.lock().unwrap().insert(app_id, plan.clone());
+    Ok(plan)
 }
 
 #[tauri::command]
@@ -80,7 +122,7 @@ struct ProgressEvent {
 }
 
 fn version_of_tag(tag: &str) -> String {
-    version::parse_tag(tag).map(|v| v.to_string()).unwrap_or_else(|| tag.to_string())
+    version::display(tag)
 }
 
 /// Final result of an install, for the UI. Sent by every install, including
@@ -93,18 +135,20 @@ struct FinishedEvent {
 }
 
 #[tauri::command]
-pub async fn install_update(app: AppHandle, app_id: Uuid) -> CmdResult<InstallReport> {
-    install_pending(&app, app_id, false).await
+pub async fn install_update(app: AppHandle, app_id: Uuid, plan_id: Option<Uuid>) -> CmdResult<InstallReport> {
+    install_pending(&app, app_id, false, plan_id).await
 }
 
 /// Why a check result cannot be installed, for the user.
 fn unavailable_reason(app_name: &str, result: &CheckResult) -> String {
     match result {
         CheckResult::UpToDate { tag } => format!("{app_name} {tag} is already installed."),
-        CheckResult::NoMatchingAsset { tag, .. } => {
-            format!("The newest release {tag} has no package for this system yet; try again later.")
+        CheckResult::NoMatchingAsset { tag, .. } => format!(
+            "The newest release {tag} has no package for this system, and the source uses no build system this app can run. Set an asset pattern or an install script in the app's settings."
+        ),
+        CheckResult::NoRelease => {
+            format!("{app_name} has no release, no version tag and no source this app knows how to build.")
         }
-        CheckResult::NoRelease => format!("{app_name} has no published release."),
         CheckResult::Skipped { tag } => format!("{tag} is skipped; undo the skip in the app's settings to install it."),
         CheckResult::Error { message } => message.clone(),
         CheckResult::Available(_) => "This update is no longer available; run a new check.".to_string(),
@@ -115,7 +159,7 @@ fn unavailable_reason(app_name: &str, result: &CheckResult) -> String {
 /// a scheduled check: used to install an app that is not on this machine yet
 /// (e.g. just after adding it). The app is re-enabled if an uninstall disabled it.
 #[tauri::command]
-pub async fn install_app(app: AppHandle, app_id: Uuid) -> CmdResult<InstallReport> {
+pub async fn install_app(app: AppHandle, app_id: Uuid, plan_id: Option<Uuid>) -> CmdResult<InstallReport> {
     let state = app.state::<AppState>();
     let tracked = state.settings().app(app_id).cloned().ok_or("Unknown app.")?;
     if state.installing.lock().unwrap().is_some() {
@@ -132,8 +176,8 @@ pub async fn install_app(app: AppHandle, app_id: Uuid) -> CmdResult<InstallRepor
     state.results.lock().unwrap().insert(app_id, result.clone());
     emit_status(&app);
 
-    let report = install_pending(&app, app_id, false).await?;
-    if matches!(report.outcome, Outcome::Installed | Outcome::InstalledRebootRequired) && !tracked.enabled {
+    let report = install_pending(&app, app_id, false, plan_id).await?;
+    if report.outcome.installed() && !tracked.enabled {
         let mut s = state.settings();
         if let Some(a) = s.app_mut(app_id) {
             a.enabled = true;
@@ -148,7 +192,14 @@ pub async fn install_app(app: AppHandle, app_id: Uuid) -> CmdResult<InstallRepor
 
 /// Installs the pending update of `app_id`. With `wait`, queues behind a
 /// running installation instead of failing (automatic installs).
-pub(crate) async fn install_pending(app: &AppHandle, app_id: Uuid, wait: bool) -> CmdResult<InstallReport> {
+/// A source build runs only with `plan_id`, the id of the build plan the
+/// user confirmed (see [`prepare_source_build`]).
+pub(crate) async fn install_pending(
+    app: &AppHandle,
+    app_id: Uuid,
+    wait: bool,
+    plan_id: Option<Uuid>,
+) -> CmdResult<InstallReport> {
     let state = app.state::<AppState>();
     let _guard = if wait {
         state.install_lock.lock().await
@@ -191,6 +242,23 @@ pub(crate) async fn install_pending(app: &AppHandle, app_id: Uuid, wait: bool) -
             return Err(reason);
         }
     };
+    // Source builds: only the exact plan the user confirmed, for this revision.
+    let plan = match &update.source {
+        None => None,
+        Some(src) => {
+            let plan = state.plans.lock().unwrap().get(&app_id).cloned();
+            match (plan, plan_id) {
+                (Some(p), Some(id)) if p.id == id && p.source == *src => Some(p),
+                (Some(p), Some(id)) if p.id == id => {
+                    return Err(format!(
+                        "{} was published since you reviewed the build; review the new build plan.",
+                        src.label
+                    ))
+                }
+                _ => return Err("Building from source needs your confirmation of the build plan.".into()),
+            }
+        }
+    };
     if !update.intermediate_tags.is_empty() {
         log(format!(
             "Upgrading directly to {}; skipping {}.",
@@ -219,25 +287,30 @@ pub(crate) async fn install_pending(app: &AppHandle, app_id: Uuid, wait: bool) -
     };
 
     let settings = state.settings();
-    let result = check::download_and_install(
-        &state.client,
-        &update,
-        &settings,
-        &state.paths.cache,
-        &state.paths.logs,
-        progress,
-    )
-    .await;
+    let opts = installer::Options { msi_ui: settings.msi_ui, log_dir: &state.paths.logs, manifests: &state.paths.installs };
+    let result = match &plan {
+        Some(plan) => check::build_from_source(plan, &tracked, opts, progress).await,
+        None => {
+            check::download_and_install(&state.client, &update, &tracked, &settings, &state.paths.cache, opts, progress)
+                .await
+        }
+    };
     *state.installing.lock().unwrap() = None;
+    if plan.is_some() {
+        state.plans.lock().unwrap().remove(&app_id);
+    }
 
     match &result {
-        Ok(report) if matches!(report.outcome, Outcome::Installed | Outcome::InstalledRebootRequired) => {
+        Ok(report) if report.outcome.installed() => {
             let mut s = state.settings();
             if let Some(a) = s.app_mut(app_id) {
-                if a.package_name.is_none() {
+                if report.package_name.is_some() {
                     a.package_name = report.package_name.clone();
                 }
-                let detected = detect::installed_version(a).await;
+                if a.windows_display_name.is_none() {
+                    a.windows_display_name = report.windows_display_name.clone();
+                }
+                let detected = detect::installed_version(a, Some(&state.paths.installs)).await;
                 a.installed_version = Some(detected.unwrap_or_else(|| version_of_tag(&update.tag)));
                 a.skipped_version = None;
             }
@@ -247,7 +320,12 @@ pub(crate) async fn install_pending(app: &AppHandle, app_id: Uuid, wait: bool) -
             state.pending.lock().unwrap().remove(&app_id);
             state.results.lock().unwrap().insert(app_id, CheckResult::UpToDate { tag: update.tag.clone() });
             let extra = if report.outcome == Outcome::InstalledRebootRequired { " A restart is required." } else { "" };
-            notify(app, "Update installed", &format!("{} {} was installed.{extra}", update.app_name, update.tag));
+            let cmds = if report.commands.is_empty() {
+                String::new()
+            } else {
+                format!(" Command: {}", report.commands.join(", "))
+            };
+            notify(app, "Update installed", &format!("{} {} was installed.{extra}{cmds}", update.app_name, update.tag));
         }
         Ok(report) => {
             if let Outcome::Failed { message, .. } = &report.outcome {
@@ -289,7 +367,7 @@ pub async fn uninstall_app(app: AppHandle, app_id: Uuid) -> CmdResult<Outcome> {
         let _ = handle.emit("install-progress", ProgressEvent { app_id, progress: Progress::Log { line } });
     };
     let settings = state.settings();
-    let opts = installer::Options { msi_ui: settings.msi_ui, log_dir: &state.paths.logs };
+    let opts = installer::Options { msi_ui: settings.msi_ui, log_dir: &state.paths.logs, manifests: &state.paths.installs };
     let result = installer::uninstall(&tracked, opts, log).await;
     *state.installing.lock().unwrap() = None;
 
@@ -298,7 +376,7 @@ pub async fn uninstall_app(app: AppHandle, app_id: Uuid) -> CmdResult<Outcome> {
         Ok(Outcome::Uninstalled | Outcome::UninstalledRebootRequired) => {
             let mut s = state.settings();
             if let Some(a) = s.app_mut(app_id) {
-                a.installed_version = detect::installed_version(a).await;
+                a.installed_version = detect::installed_version(a, Some(&state.paths.installs)).await;
                 a.skipped_version = None;
                 a.enabled = false;
             }
@@ -378,7 +456,7 @@ async fn restore_settings(app: &AppHandle, imported: Settings, mode: ImportMode)
     let mut merged = backup::apply(&state.settings(), imported, mode).map_err(err)?;
     // A backup may come from another machine: trust what is actually installed here.
     for a in &mut merged.apps {
-        if let Some(v) = detect::installed_version(a).await {
+        if let Some(v) = detect::installed_version(a, Some(&state.paths.installs)).await {
             a.installed_version = Some(v);
         }
     }

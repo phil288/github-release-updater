@@ -18,3 +18,4 @@
 | 2026-10-29 | [Install scripts per app](2026-10-29-install-scripts-per-app.md) | done (not clicked live) |
 | 2026-12-03 | [One-line curl install](2026-12-03-curl-install.md) | done (piped --help tested, real install not run) |
 | 2026-12-06 | [Install from releases](2026-12-06-install-from-releases.md) | done (mocked UI; real install not run) |
+| 2026-12-07 | [Install any repository from its URL](2026-12-07-install-any-repo.md) | done on Linux (real installs in a temp HOME); Windows compile-checked only |

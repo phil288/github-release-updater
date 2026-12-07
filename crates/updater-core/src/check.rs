@@ -1,10 +1,11 @@
 //! Update check and install pipeline shared by the scheduler and the UI.
 
-use crate::assets::{self, Asset, Platform};
+use crate::assets::{self, Asset, AssetKind, Platform};
 use crate::checksum::{self, Source};
 use crate::config::{Settings, TrackedApp};
 use crate::github::{self, Client, Release};
 use crate::installer::{self, Outcome};
+use crate::source::{BuildSystem, SourceRef};
 use crate::{download, version, Error, Result};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -23,18 +24,33 @@ pub struct UpdateInfo {
     pub published_at: Option<String>,
     pub notes: Option<String>,
     pub prerelease: bool,
-    /// Release asset to install; `None` when installed by [`Self::install_script`].
+    /// Release asset to install; `None` when installed by [`Self::install_script`]
+    /// or built from [`Self::source`].
     #[serde(default)]
     pub asset: Option<Asset>,
+    /// Format of [`Self::asset`].
+    #[serde(default)]
+    pub asset_kind: Option<AssetKind>,
     /// URL of the install script run instead of installing an asset.
     #[serde(default)]
     pub install_script: Option<String>,
+    /// Source revision to build when no release asset fits this machine.
+    /// Always needs the user's confirmation of a build plan.
+    #[serde(default)]
+    pub source: Option<SourceRef>,
     /// Every asset of the release; needed to locate checksum files.
     pub release_assets: Vec<Asset>,
     /// Releases between the installed version and `tag` that are jumped over
     /// (newest first). Updates always go straight to the highest version.
     #[serde(default)]
     pub intermediate_tags: Vec<String>,
+}
+
+impl UpdateInfo {
+    /// Installs without a password / UAC prompt.
+    pub fn needs_confirmation(&self) -> bool {
+        self.source.is_some()
+    }
 }
 
 /// Result of looking at one tracked app.
@@ -44,20 +60,37 @@ pub enum CheckResult {
     UpToDate { tag: String },
     Skipped { tag: String },
     Available(Box<UpdateInfo>),
+    /// No release, no tag with a build system we can use.
     NoRelease,
+    /// The release has nothing installable here and the source cannot be built.
     NoMatchingAsset { tag: String, assets: Vec<String> },
     Error { message: String },
 }
 
-/// Preview shown while editing an app: which asset would be picked.
+/// Preview shown while editing an app: what would be installed.
 #[derive(Debug, Clone, Serialize)]
 pub struct Preview {
     pub tag: String,
     pub selected: Option<String>,
+    pub selected_kind: Option<AssetKind>,
+    /// Installs into the user's home, no password / UAC prompt.
+    pub user_space: bool,
     pub installer_assets: Vec<String>,
     pub checksum: Option<String>,
     /// Install script used instead of an asset on this OS.
     pub install_script: Option<String>,
+    /// Built from source (after confirmation) because no asset fits.
+    pub source: Option<SourceRef>,
+}
+
+/// Fetches the releases, with a second page when the first 50 hold no
+/// eligible release (projects publishing many nightlies).
+async fn fetch_releases(client: &Client, app: &TrackedApp) -> Result<Vec<Release>> {
+    let mut releases = client.releases(&app.repo).await?;
+    if releases.len() >= 50 && github::pick_highest(&releases, app.include_prerelease).is_none() {
+        releases.extend(client.releases_page(&app.repo, 2).await?);
+    }
+    Ok(releases)
 }
 
 pub async fn preview(
@@ -66,29 +99,40 @@ pub async fn preview(
     platform: Platform,
 ) -> Result<Option<Preview>> {
     let pattern = app.compiled_pattern(platform.os)?;
-    let releases = client.releases(&app.repo).await?;
-    let Some(release) = github::pick_highest(&releases, app.include_prerelease) else {
+    let releases = fetch_releases(client, app).await?;
+    let release = github::pick_highest(&releases, app.include_prerelease);
+    let selected = release.and_then(|r| {
+        assets::select_with(&r.assets, platform, pattern.as_ref(), installer::kind_usable)
+    });
+    let install_script = app.install_script(platform.os).map(str::to_string);
+    let source = if selected.is_none() && install_script.is_none() {
+        find_source(client, app, release, platform).await?
+    } else {
+        None
+    };
+    let Some(tag) = release
+        .map(|r| r.tag_name.clone())
+        .or_else(|| source.as_ref().map(|s| s.label.clone()))
+    else {
         return Ok(None);
     };
-    let selected = assets::select(&release.assets, platform, pattern.as_ref());
     let checksum = selected
-        .and_then(|a| checksum::find_source(a, &release.assets))
+        .and_then(|s| checksum::find_source(s.asset, &release?.assets))
         .map(|s| match s {
             Source::Digest(_) => "GitHub asset digest".to_string(),
             Source::File(f) => f.name.clone(),
         });
-    let ext = platform.extension();
     Ok(Some(Preview {
-        tag: release.tag_name.clone(),
-        selected: selected.map(|a| a.name.clone()),
+        tag,
+        selected: selected.map(|s| s.asset.name.clone()),
+        selected_kind: selected.map(|s| s.kind),
+        user_space: selected.is_some_and(|s| s.kind.user_space()),
         installer_assets: release
-            .assets
-            .iter()
-            .filter(|a| a.name.to_ascii_lowercase().ends_with(ext))
-            .map(|a| a.name.clone())
-            .collect(),
+            .map(|r| assets::candidates(&r.assets, platform))
+            .unwrap_or_default(),
         checksum,
-        install_script: app.install_script(platform.os).map(str::to_string),
+        install_script,
+        source,
     }))
 }
 
@@ -103,8 +147,113 @@ pub async fn check_app(client: &Client, app: &TrackedApp, platform: Platform) ->
 
 async fn check_inner(client: &Client, app: &TrackedApp, platform: Platform) -> Result<CheckResult> {
     let pattern = app.compiled_pattern(platform.os)?;
-    let releases = client.releases(&app.repo).await?;
-    Ok(evaluate(app, &releases, platform, pattern.as_ref()))
+    let releases = fetch_releases(client, app).await?;
+    let result = evaluate(app, &releases, platform, pattern.as_ref(), installer::kind_usable);
+    if matches!(
+        result,
+        CheckResult::NoRelease | CheckResult::NoMatchingAsset { .. }
+    ) {
+        let release = github::pick_highest(&releases, app.include_prerelease);
+        if let Some(src) = find_source(client, app, release, platform).await? {
+            return Ok(evaluate_source(app, src, release));
+        }
+    }
+    Ok(result)
+}
+
+/// The source revision to build when nothing else is installable: the
+/// highest release's tag, else the highest version tag, else the default
+/// branch. `None` when the repository has no build system we can use.
+async fn find_source(
+    client: &Client,
+    app: &TrackedApp,
+    release: Option<&Release>,
+    platform: Platform,
+) -> Result<Option<SourceRef>> {
+    let (git_ref, commit, is_tag) = match release {
+        Some(r) => (r.tag_name.clone(), None, true),
+        None => {
+            let tags = client.tags(&app.repo).await?;
+            match github::pick_highest_tag(&tags, app.include_prerelease) {
+                Some(t) => (t.name.clone(), Some(t.commit.sha.clone()), true),
+                None => {
+                    let info = client.repo_info(&app.repo).await?;
+                    let sha = client.branch_head(&app.repo, &info.default_branch).await?;
+                    (info.default_branch, Some(sha), false)
+                }
+            }
+        }
+    };
+    let names = client
+        .root_entries(&app.repo, commit.as_deref().unwrap_or(&git_ref))
+        .await?;
+    let Some(system) = BuildSystem::detect(&names, platform.os) else {
+        return Ok(None);
+    };
+    let label = if is_tag {
+        git_ref.clone()
+    } else {
+        format!(
+            "{git_ref}@{}",
+            commit.as_deref().unwrap_or_default().chars().take(7).collect::<String>()
+        )
+    };
+    Ok(Some(SourceRef {
+        git_ref,
+        commit,
+        is_tag,
+        label,
+        system,
+        submodules: names.iter().any(|n| n == ".gitmodules"),
+    }))
+}
+
+/// Offers a source build of `src` if it is newer than what is installed.
+fn evaluate_source(app: &TrackedApp, src: SourceRef, release: Option<&Release>) -> CheckResult {
+    let tag = src.label.clone();
+    let installed = app.installed_version.as_deref();
+    let newer = if src.is_tag {
+        version::is_newer(&tag, installed)
+    } else {
+        installed.is_none_or(|i| i.trim() != tag)
+    };
+    if !newer {
+        return CheckResult::UpToDate { tag };
+    }
+    if app.skipped_version.as_deref().is_some_and(|s| {
+        if src.is_tag {
+            !version::compare(&tag, s).is_gt()
+        } else {
+            s == tag
+        }
+    }) {
+        return CheckResult::Skipped { tag };
+    }
+    let html_url = release.map(|r| r.html_url.clone()).unwrap_or_else(|| {
+        format!(
+            "https://github.com/{}/tree/{}",
+            app.repo,
+            src.commit.as_deref().unwrap_or(&src.git_ref)
+        )
+    });
+    CheckResult::Available(Box::new(UpdateInfo {
+        app_id: app.id,
+        app_name: app.display_name().to_string(),
+        repo: app.repo.clone(),
+        installed_version: app.installed_version.clone(),
+        tag,
+        release_name: release.and_then(|r| r.name.clone()),
+        html_url,
+        published_at: release.and_then(|r| r.published_at.clone()),
+        notes: release.and_then(|r| r.body.as_ref().map(|b| b.chars().take(4000).collect())),
+        prerelease: release.is_some_and(|r| r.prerelease),
+        asset: None,
+        asset_kind: None,
+        install_script: None,
+        source: Some(src),
+        release_assets: release.map(|r| r.assets.clone()).unwrap_or_default(),
+        intermediate_tags: Vec::new(),
+    }))
 }
 
 /// Decides what to offer: only the highest eligible release, never one of the
@@ -114,6 +263,7 @@ fn evaluate(
     releases: &[Release],
     platform: Platform,
     pattern: Option<&regex::Regex>,
+    usable: impl Fn(AssetKind) -> bool,
 ) -> CheckResult {
     let Some(release) = github::pick_highest(releases, app.include_prerelease) else {
         return CheckResult::NoRelease;
@@ -144,18 +294,18 @@ fn evaluate(
         .map(|r| r.tag_name.clone())
         .collect();
     let install_script = app.install_script(platform.os).map(str::to_string);
-    let asset = assets::select(&release.assets, platform, pattern).cloned();
-    if asset.is_none() && install_script.is_none() {
+    let selected = assets::select_with(&release.assets, platform, pattern, usable)
+        .map(|s| (s.asset.clone(), s.kind));
+    if selected.is_none() && install_script.is_none() {
         return CheckResult::NoMatchingAsset {
             tag,
             assets: release.assets.iter().map(|a| a.name.clone()).collect(),
         };
     }
     // The script decides what to install; no asset is downloaded.
-    let asset = if install_script.is_some() {
-        None
-    } else {
-        asset
+    let (asset, asset_kind) = match (&install_script, selected) {
+        (None, Some((a, k))) => (Some(a), Some(k)),
+        _ => (None, None),
     };
     CheckResult::Available(Box::new(UpdateInfo {
         app_id: app.id,
@@ -169,7 +319,9 @@ fn evaluate(
         notes: release.body.map(|b| b.chars().take(4000).collect()),
         prerelease: release.prerelease,
         asset,
+        asset_kind,
         install_script,
+        source: None,
         release_assets: release.assets,
         intermediate_tags,
     }))
@@ -195,25 +347,56 @@ pub struct InstallReport {
     pub verified: bool,
     /// Debian package name read from the .deb, to fill in `package_name`.
     pub package_name: Option<String>,
+    /// "Programs and Features" name created by a setup program.
+    #[serde(default)]
+    pub windows_display_name: Option<String>,
+    pub kind: Option<AssetKind>,
+    /// Commands made available (on PATH / in ~/.local/bin).
+    #[serde(default)]
+    pub commands: Vec<String>,
+}
+
+fn report(outcome: Outcome, tag: &str, file: PathBuf, verified: bool, manifest: Option<crate::installed::Manifest>) -> InstallReport {
+    InstallReport {
+        outcome,
+        tag: tag.to_string(),
+        file,
+        verified,
+        package_name: manifest
+            .as_ref()
+            .filter(|m| m.kind == AssetKind::Deb)
+            .and_then(|m| m.package.clone()),
+        windows_display_name: manifest.as_ref().and_then(|m| m.windows_display_name.clone()),
+        kind: manifest.as_ref().map(|m| m.kind),
+        commands: manifest.map(|m| m.commands).unwrap_or_default(),
+    }
 }
 
 /// Download → verify → install, or download → run for an install script.
+/// Source builds go through [`crate::source::prepare`] and [`build_from_source`]
+/// instead, because they need the user's confirmation.
 pub async fn download_and_install(
     client: &Client,
     update: &UpdateInfo,
+    app: &TrackedApp,
     settings: &Settings,
     cache_dir: &Path,
-    log_dir: &Path,
+    opts: installer::Options<'_>,
     progress: impl Fn(Progress) + Send + Sync + Clone + 'static,
 ) -> Result<InstallReport> {
     let repo_dir = update.repo.replace('/', "_");
     let dir = cache_dir
         .join(download::sanitize_file_name(&repo_dir))
         .join(download::sanitize_file_name(&update.tag));
-    let asset = match (&update.asset, &update.install_script) {
-        (_, Some(url)) => return run_install_script(url, &dir, update, progress).await,
-        (Some(asset), None) => asset,
-        (None, None) => {
+    let asset = match (&update.asset, &update.install_script, &update.source) {
+        (_, Some(url), _) => return run_install_script(url, &dir, update, progress).await,
+        (Some(asset), None, _) => asset,
+        (None, None, Some(_)) => {
+            return Err(Error::Installer(
+                "this version is built from source and needs your confirmation first".into(),
+            ))
+        }
+        (None, None, None) => {
             return Err(Error::Installer(format!(
                 "{} has no installable asset",
                 update.tag
@@ -235,10 +418,19 @@ pub async fn download_and_install(
         return Err(Error::ChecksumMissing(asset.name.clone()));
     }
 
-    let http = download::download_client()?;
-    {
+    // A verified copy from an earlier attempt (e.g. a cancelled password prompt) is reused.
+    let cached = match &expected {
+        Some(exp) if dest.is_file() => checksum::hash_file_like(&dest, exp).await.ok().as_ref() == Some(exp),
+        _ => false,
+    };
+    if cached {
+        progress(Progress::Log {
+            line: format!("Using the already downloaded {}", asset.name),
+        });
+    } else {
+        let http = download::download_client()?;
         let p = progress.clone();
-        download::download(&http, &asset.browser_download_url, &dest, move |d, t| {
+        download::download_verified(&http, &asset.browser_download_url, &dest, asset.size, move |d, t| {
             p(Progress::Downloading {
                 downloaded: d,
                 total: t,
@@ -248,49 +440,78 @@ pub async fn download_and_install(
     }
 
     progress(Progress::Verifying);
-    let actual = checksum::sha256_file(&dest).await?;
     let verified = match &expected {
-        Some(exp) if *exp != actual => {
-            let _ = tokio::fs::remove_file(&dest).await;
-            return Err(Error::ChecksumMismatch {
-                file: asset.name.clone(),
-                expected: exp.clone(),
-                actual,
-            });
-        }
-        Some(_) => {
+        Some(exp) => {
+            let actual = checksum::hash_file_like(&dest, exp).await?;
+            if *exp != actual {
+                let _ = tokio::fs::remove_file(&dest).await;
+                return Err(Error::ChecksumMismatch {
+                    file: asset.name.clone(),
+                    expected: exp.clone(),
+                    actual,
+                });
+            }
             progress(Progress::Log {
-                line: format!("SHA-256 verified: {actual}"),
+                line: format!("{} verified: {actual}", checksum::algorithm_name(exp)),
             });
             true
         }
         None => {
+            let actual = checksum::sha256_file(&dest).await?;
             progress(Progress::Log {
                 line: format!("No checksum published; SHA-256 is {actual}"),
             });
             false
         }
     };
-    let package_name = crate::detect::deb_package_name(&dest).await;
 
+    let mut kind = update
+        .asset_kind
+        .or_else(|| assets::classify(&asset.name))
+        .ok_or_else(|| Error::Installer(format!("unknown file type: {}", asset.name)))?;
+    if kind == AssetKind::PortableExe && installer::exe_is_setup(&dest) {
+        kind = AssetKind::SetupExe;
+    }
+    progress(Progress::Log {
+        line: format!(
+            "Installing {} ({}{})",
+            asset.name,
+            kind.label(),
+            if kind.user_space() { ", into your home folder" } else { "" }
+        ),
+    });
     progress(Progress::Installing);
     let p = progress.clone();
-    let outcome = installer::install(
-        &dest,
-        installer::Options {
-            msi_ui: settings.msi_ui,
-            log_dir,
+    let (outcome, manifest) = installer::install(
+        installer::Request {
+            file: &dest,
+            kind,
+            asset_name: &asset.name,
+            app,
+            version: &update.tag,
         },
+        opts,
         move |line| p(Progress::Log { line }),
     )
     .await?;
-    Ok(InstallReport {
-        outcome,
-        tag: update.tag.clone(),
-        file: dest,
-        verified,
-        package_name,
+    Ok(report(outcome, &update.tag, dest, verified, manifest))
+}
+
+/// Runs a build plan the user confirmed, then installs the result.
+pub async fn build_from_source(
+    plan: &crate::source::BuildPlan,
+    app: &TrackedApp,
+    opts: installer::Options<'_>,
+    progress: impl Fn(Progress) + Send + Sync + Clone + 'static,
+) -> Result<InstallReport> {
+    progress(Progress::Installing);
+    let dirs = installer::UserDirs::detect()?;
+    let p = progress.clone();
+    let (outcome, manifest) = crate::source::build(plan, app, &dirs, opts.manifests, move |line| {
+        p(Progress::Log { line })
     })
+    .await?;
+    Ok(report(outcome, &plan.source.label, plan.source_dir.clone(), false, manifest))
 }
 
 /// Fetches the install script and runs it. There is no published checksum to
@@ -320,13 +541,7 @@ async fn run_install_script(
     progress(Progress::Installing);
     let p = progress.clone();
     let outcome = installer::run_script(&dest, move |line| p(Progress::Log { line })).await?;
-    Ok(InstallReport {
-        outcome,
-        tag: update.tag.clone(),
-        file: dest,
-        verified: false,
-        package_name: None,
-    })
+    Ok(report(outcome, &update.tag, dest, false, None))
 }
 
 #[cfg(test)]
@@ -355,7 +570,7 @@ mod tests {
         };
         let mut app = TrackedApp::new("storytold/wordcraft").unwrap();
         app.installed_version = Some("0.7.0".into());
-        match evaluate(&app, &[release("v0.8.0")], p, None) {
+        match evaluate(&app, &[release("v0.8.0")], p, None, |_| true) {
             CheckResult::Available(u) => {
                 assert_eq!(u.asset.unwrap().name, "wordcraft-0.8.0-linux-x86_64.deb")
             }
@@ -363,12 +578,12 @@ mod tests {
         }
         app.skipped_version = Some("v0.8.0".into());
         assert!(matches!(
-            evaluate(&app, &[release("v0.8.0")], p, None),
+            evaluate(&app, &[release("v0.8.0")], p, None, |_| true),
             CheckResult::Skipped { .. }
         ));
         app.installed_version = Some("0.8.0".into());
         assert!(matches!(
-            evaluate(&app, &[release("v0.8.0")], p, None),
+            evaluate(&app, &[release("v0.8.0")], p, None, |_| true),
             CheckResult::UpToDate { .. }
         ));
         app.installed_version = None;
@@ -378,7 +593,7 @@ mod tests {
             arch: Arch::X86,
         };
         assert!(matches!(
-            evaluate(&app, &[release("v0.8.0")], riscv, None),
+            evaluate(&app, &[release("v0.8.0")], riscv, None, |_| true),
             CheckResult::NoMatchingAsset { .. }
         ));
     }
@@ -414,12 +629,12 @@ mod tests {
             release("v0.4.0"),
         ];
 
-        let u = available(evaluate(&app, &rs, p, None));
+        let u = available(evaluate(&app, &rs, p, None, |_| true));
         assert_eq!(u.tag, "v0.9.0");
         assert_eq!(u.intermediate_tags, ["v0.8.0", "v0.7.5", "v0.6.0"]);
 
         app.include_prerelease = true;
-        let u = available(evaluate(&app, &rs, p, None));
+        let u = available(evaluate(&app, &rs, p, None, |_| true));
         assert_eq!(u.tag, "v1.0.0-beta.1");
         assert_eq!(
             u.intermediate_tags.first().map(String::as_str),
@@ -430,15 +645,15 @@ mod tests {
         // Skipping v0.9.0 suppresses it and everything below, but not a later v0.10.0.
         app.skipped_version = Some("v0.9.0".into());
         assert!(matches!(
-            evaluate(&app, &rs, p, None),
+            evaluate(&app, &rs, p, None, |_| true),
             CheckResult::Skipped { .. }
         ));
         let mut newer = rs.to_vec();
         newer.insert(0, release("v0.10.0"));
-        assert_eq!(available(evaluate(&app, &newer, p, None)).tag, "v0.10.0");
+        assert_eq!(available(evaluate(&app, &newer, p, None, |_| true)).tag, "v0.10.0");
 
         assert!(matches!(
-            evaluate(&app, &[], p, None),
+            evaluate(&app, &[], p, None, |_| true),
             CheckResult::NoRelease
         ));
     }
@@ -453,7 +668,7 @@ mod tests {
             os: Os::Linux,
             arch: Arch::X86,
         };
-        let u = available(evaluate(&app, &[release("v0.8.0")], x86, None));
+        let u = available(evaluate(&app, &[release("v0.8.0")], x86, None, |_| true));
         assert_eq!(
             u.install_script.as_deref(),
             Some("https://zed.dev/install.sh")
@@ -464,7 +679,7 @@ mod tests {
             os: Os::Windows,
             arch: Arch::X64,
         };
-        let r = evaluate(&app, &[release("v0.8.0")], win, None);
+        let r = evaluate(&app, &[release("v0.8.0")], win, None, |_| true);
         if let CheckResult::Available(u) = r {
             assert!(u.install_script.is_none());
         }

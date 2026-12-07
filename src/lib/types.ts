@@ -71,6 +71,61 @@ export interface RemoteBackup {
 
 export type ImportMode = "replace" | "merge";
 
+/** Release asset format (mirrors `assets::AssetKind`). */
+export type AssetKind =
+  | "deb"
+  | "rpm"
+  | "app_image"
+  | "snap"
+  | "flatpak"
+  | "tarball"
+  | "zip"
+  | "binary"
+  | "msi"
+  | "msix"
+  | "setup_exe"
+  | "portable_exe";
+
+export type BuildSystem = "cargo" | "go" | "c_make" | "meson" | "autotools" | "make" | "python" | "node" | "dotnet";
+
+/** Source revision built when no release asset fits this machine. */
+export interface SourceRef {
+  git_ref: string;
+  commit: string | null;
+  is_tag: boolean;
+  label: string;
+  system: BuildSystem;
+  submodules: boolean;
+}
+
+export interface BuildPlan {
+  id: string;
+  app_id: string;
+  repo: string;
+  source: SourceRef;
+  system_label: string;
+  source_dir: string;
+  prefix: string;
+  commands: string[];
+  missing: { tool: string; hint: string }[];
+  blockers: string[];
+  warnings: string[];
+}
+
+/** What an installation by this app put on the machine. */
+export interface Manifest {
+  kind: AssetKind;
+  source_build: string | null;
+  version: string;
+  root: string | null;
+  files: string[];
+  package: string | null;
+  path_entry: string | null;
+  windows_display_name: string | null;
+  setup: string | null;
+  commands: string[];
+}
+
 export interface UpdateInfo {
   app_id: string;
   app_name: string;
@@ -82,9 +137,12 @@ export interface UpdateInfo {
   published_at: string | null;
   notes: string | null;
   prerelease: boolean;
-  /** `null` when installed by `install_script`. */
+  /** `null` when installed by `install_script` or built from `source`. */
   asset: Asset | null;
+  asset_kind: AssetKind | null;
   install_script: string | null;
+  /** Built from source after the user confirms the build plan. */
+  source: SourceRef | null;
   release_assets: Asset[];
   /** Releases jumped over, newest first. */
   intermediate_tags: string[];
@@ -135,14 +193,21 @@ export interface InstallReport {
   file: string;
   verified: boolean;
   package_name: string | null;
+  windows_display_name: string | null;
+  kind: AssetKind | null;
+  commands: string[];
 }
 
 export interface Preview {
   tag: string;
   selected: string | null;
+  selected_kind: AssetKind | null;
+  /** Installs into the user's home: no password / UAC prompt. */
+  user_space: boolean;
   installer_assets: string[];
   install_script: string | null;
   checksum: string | null;
+  source: SourceRef | null;
 }
 
 export interface Platform {
@@ -151,3 +216,27 @@ export interface Platform {
 }
 
 export type Page = "updates" | "apps" | "settings";
+
+const KIND_LABELS: Record<AssetKind, string> = {
+  deb: ".deb package",
+  rpm: ".rpm package",
+  app_image: "AppImage",
+  snap: "snap package",
+  flatpak: "Flatpak bundle",
+  tarball: "archive",
+  zip: "zip archive",
+  binary: "executable",
+  msi: "MSI installer",
+  msix: "MSIX package",
+  setup_exe: "setup program",
+  portable_exe: "portable app",
+};
+
+export function kindLabel(kind: AssetKind | null | undefined): string {
+  return kind ? KIND_LABELS[kind] : "package";
+}
+
+/** Formats installed with a password (polkit) or UAC prompt. */
+export function needsElevation(kind: AssetKind | null | undefined): boolean {
+  return kind === "deb" || kind === "snap" || kind === "msi" || kind === "setup_exe" || kind == null;
+}

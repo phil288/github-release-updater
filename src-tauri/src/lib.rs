@@ -84,6 +84,8 @@ pub(crate) async fn run_check(app: &AppHandle) {
         available
             .values()
             .filter(|u| settings.app(u.app_id).is_some_and(|a| a.auto_update))
+            // Source builds run the repository's code: never without the user's confirmation.
+            .filter(|u| !u.needs_confirmation())
             .filter(|u| declined.get(&u.app_id) != Some(&u.tag))
             .map(|u| u.app_id)
             .collect()
@@ -132,7 +134,7 @@ async fn auto_install(app: &AppHandle, ids: Vec<Uuid>) {
     }
     for id in ids {
         let Some(tag) = state.pending.lock().unwrap().get(&id).map(|u| u.tag.clone()) else { continue };
-        let declined = match commands::install_pending(app, id, true).await {
+        let declined = match commands::install_pending(app, id, true, None).await {
             Ok(report) => !matches!(report.outcome, Outcome::Installed | Outcome::InstalledRebootRequired),
             // Installed or skipped meanwhile: nothing to remember.
             Err(_) if !state.pending.lock().unwrap().contains_key(&id) => false,
@@ -307,6 +309,7 @@ pub fn run() {
                 auto_installing: Default::default(),
                 auto_declined: Default::default(),
                 install_lock: Default::default(),
+                plans: Default::default(),
                 wake: Default::default(),
                 settings_saved: Default::default(),
                 tray_updates_item: Default::default(),
@@ -339,6 +342,8 @@ pub fn run() {
             commands::check_now,
             commands::install_update,
             commands::install_app,
+            commands::prepare_source_build,
+            commands::get_manifests,
             commands::skip_version,
             commands::uninstall_app,
             commands::export_backup,

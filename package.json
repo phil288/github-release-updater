@@ -2,7 +2,7 @@
   "name": "gh-release-updater",
   "private": true,
   "version": "0.1.0",
-  "description": "Auto-update apps installed from GitHub releases: a tray app that installs new .deb (Ubuntu) and .msi (Windows) release packages.",
+  "description": "Install and auto-update any app from its GitHub repository URL on Ubuntu and Windows: .deb, AppImage, Flatpak, snap, archives, .msi, setup .exe, MSIX, or a confirmed source build.",
   "license": "MIT",
   "author": "Philippe S",
   "homepage": "https://phil288.github.io/github-release-updater/",

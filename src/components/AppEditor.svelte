@@ -2,7 +2,7 @@
   import { onMount, untrack } from "svelte";
   import { api, errorText } from "../lib/api";
   import { store } from "../lib/store.svelte";
-  import type { Preview, TrackedApp } from "../lib/types";
+  import { kindLabel, type Preview, type TrackedApp } from "../lib/types";
 
   let { app, isNew, onsave, oncancel }: {
     app: TrackedApp;
@@ -79,7 +79,10 @@
 
   // A new app that is not on this machine yet can be installed straight from its latest release.
   const canInstall = $derived(
-    isNew && draft.installed_version.trim() === "" && !!preview && !!(preview.selected || preview.install_script),
+    isNew &&
+      draft.installed_version.trim() === "" &&
+      !!preview &&
+      !!(preview.selected || preview.install_script || preview.source),
   );
 
   // Show the asset selection right away for new apps.
@@ -110,9 +113,9 @@
       <input type="text" bind:value={draft.windows_display_name} placeholder={draft.name || draft.repo.split("/")[1]} /></label>
 
     <label class="field"><span>Ubuntu asset pattern (regex, optional)</span>
-      <input type="text" bind:value={draft.linux} placeholder="automatic: .deb for this CPU" /></label>
+      <input type="text" bind:value={draft.linux} placeholder="automatic: .deb, AppImage, Flatpak, snap, archive…" /></label>
     <label class="field"><span>Windows asset pattern (regex, optional)</span>
-      <input type="text" bind:value={draft.windows} placeholder="automatic: .msi for this CPU" /></label>
+      <input type="text" bind:value={draft.windows} placeholder="automatic: .msi, setup .exe, MSIX, zip…" /></label>
 
     <label class="field"><span>Ubuntu install script (https URL, optional, run with sh)</span>
       <input type="text" bind:value={draft.script_linux} placeholder="https://zed.dev/install.sh or curl -f … | sh" /></label>
@@ -138,17 +141,25 @@
       <button type="button" onclick={runPreview} disabled={previewing}>{previewing ? "Checking…" : "Test match"}</button>
     </div>
     {#if preview === null}
-      <p class="muted small">This repository has no published release.</p>
+      <p class="muted small">
+        This repository has no release, no version tag and no source this app knows how to build.
+      </p>
     {:else if preview}
       <p class="small">
-        Latest release <strong>{preview.tag}</strong>:
+        Latest {preview.source && !preview.selected ? "version" : "release"} <strong>{preview.tag}</strong>:
         {#if preview.install_script}
           runs install script <code>{preview.install_script}</code>
           <span class="warn">· runs as your user, no checksum</span>
         {:else if preview.selected}
-          <code>{preview.selected}</code>
+          <code>{preview.selected}</code> · {kindLabel(preview.selected_kind)}
+          {#if preview.user_space}<span class="ok"> · installs in your home folder, no password needed</span>{/if}
           <span class={preview.checksum ? "ok" : "warn"}>
             · {preview.checksum ? `checksum from ${preview.checksum}` : "no checksum published"}</span>
+        {:else if preview.source}
+          no ready-made package for this system —
+          <span class="warn">built from source ({preview.source.system.replace("c_make", "CMake")})</span>;
+          you review the exact build commands before anything runs
+          {#if preview.source.submodules}<span class="muted"> · uses git submodules</span>{/if}
         {:else}
           <span class="danger-text">no matching asset</span>
         {/if}
@@ -167,7 +178,7 @@
         disabled={!!store.status?.installing}
         title="Add, then download and install the latest release now"
       >
-        Add and install {preview?.tag}
+        Add and {preview?.source && !preview.selected && !preview.install_script ? "build" : "install"} {preview?.tag}
       </button>
     {/if}
     <button class:primary={!canInstall} onclick={() => onsave(build(), false)}>{isNew ? "Add application" : "Save"}</button>

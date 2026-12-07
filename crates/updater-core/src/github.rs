@@ -152,14 +152,48 @@ impl Client {
     /// "latest" is the most recently *published* release, which can be a
     /// backport (v0.7.5 published after v0.8.0) rather than the highest version.
     pub async fn releases(&self, repo: &str) -> Result<Vec<Release>> {
-        let url = format!("{API}/repos/{repo}/releases?per_page=50");
+        self.releases_page(repo, 1).await
+    }
+
+    /// One page (1-based) of 50 releases.
+    pub async fn releases_page(&self, repo: &str, page: u32) -> Result<Vec<Release>> {
+        let url = format!("{API}/repos/{repo}/releases?per_page=50&page={page}");
         let Some(body) = self.get_json(repo, &url).await? else {
-            return Err(Error::GitHub {
-                repo: repo.into(),
-                message: "repository not found (or private without a token)".into(),
-            });
+            return Err(not_found(repo));
         };
         Ok(serde_json::from_str(&body)?)
+    }
+
+    /// Default branch and other repository facts.
+    pub async fn repo_info(&self, repo: &str) -> Result<RepoInfo> {
+        let url = format!("{API}/repos/{repo}");
+        let body = self.get_json(repo, &url).await?.ok_or_else(|| not_found(repo))?;
+        Ok(serde_json::from_str(&body)?)
+    }
+
+    /// The most recent tags (up to 100), in GitHub's order.
+    pub async fn tags(&self, repo: &str) -> Result<Vec<Tag>> {
+        let url = format!("{API}/repos/{repo}/tags?per_page=100");
+        let body = self.get_json(repo, &url).await?.ok_or_else(|| not_found(repo))?;
+        Ok(serde_json::from_str(&body)?)
+    }
+
+    /// Commit SHA at the head of `branch`.
+    pub async fn branch_head(&self, repo: &str, branch: &str) -> Result<String> {
+        let url = format!("{API}/repos/{repo}/branches/{}", url_part(branch));
+        let body = self.get_json(repo, &url).await?.ok_or_else(|| not_found(repo))?;
+        let b: Branch = serde_json::from_str(&body)?;
+        Ok(b.commit.sha)
+    }
+
+    /// Names at the root of the repository at `git_ref` (empty for an empty repository).
+    pub async fn root_entries(&self, repo: &str, git_ref: &str) -> Result<Vec<String>> {
+        let url = format!("{API}/repos/{repo}/contents/?ref={}", url_part(git_ref));
+        let Some(body) = self.get_json(repo, &url).await? else {
+            return Ok(Vec::new());
+        };
+        let entries: Vec<ContentEntry> = serde_json::from_str(&body).unwrap_or_default();
+        Ok(entries.into_iter().map(|e| e.name).collect())
     }
 
     /// Downloads a small text asset (checksum list).
@@ -177,6 +211,57 @@ impl Client {
     pub fn http(&self) -> &reqwest::Client {
         &self.http
     }
+}
+
+fn not_found(repo: &str) -> Error {
+    Error::GitHub {
+        repo: repo.into(),
+        message: "repository not found (or private without a token)".into(),
+    }
+}
+
+/// Percent-encodes a ref for use in a URL path or query.
+fn url_part(s: &str) -> String {
+    url::form_urlencoded::byte_serialize(s.as_bytes()).collect()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RepoInfo {
+    pub default_branch: String,
+    pub html_url: String,
+    #[serde(default)]
+    pub description: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Tag {
+    pub name: String,
+    pub commit: CommitRef,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CommitRef {
+    pub sha: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct Branch {
+    commit: CommitRef,
+}
+
+#[derive(Debug, Deserialize)]
+struct ContentEntry {
+    name: String,
+}
+
+/// The highest-versioned tag, skipping pre-releases unless asked. Tags that
+/// are not versions are ignored.
+pub fn pick_highest_tag(tags: &[Tag], include_prerelease: bool) -> Option<&Tag> {
+    tags.iter()
+        .filter_map(|t| version::parse_tag(&t.name).map(|v| (v, t)))
+        .filter(|(v, _)| include_prerelease || v.pre.is_empty())
+        .max_by(|(a, _), (b, _)| a.cmp_precedence(b))
+        .map(|(_, t)| t)
 }
 
 /// Whether a release may be offered: never drafts; pre-releases only when asked.

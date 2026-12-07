@@ -7,6 +7,8 @@
   import Updates from "./components/Updates.svelte";
   import Apps from "./components/Apps.svelte";
   import SettingsPage from "./components/Settings.svelte";
+  import ConfirmBuild from "./components/ConfirmBuild.svelte";
+  import { refreshInstalled } from "./lib/install";
 
   let loadError = $state<string | null>(null);
 
@@ -45,15 +47,16 @@
         p.stage = e.payload.stage;
         p.message = e.payload.message;
         // An automatic install may have changed the installed version.
-        api.getSettings().then((s) => (store.settings = s), () => {});
+        refreshInstalled().catch(() => {});
       }),
     ];
     (async () => {
       try {
-        [store.settings, store.status, store.platform] = await Promise.all([
+        [store.settings, store.status, store.platform, store.manifests] = await Promise.all([
           api.getSettings(),
           api.getStatus(),
           api.platform(),
+          api.getManifests(),
         ]);
       } catch (e) {
         loadError = errorText(e);
@@ -74,6 +77,8 @@
     </button>
   {/each}
 </nav>
+
+<ConfirmBuild />
 
 <main>
   {#if loadError}

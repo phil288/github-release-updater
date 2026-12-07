@@ -1,5 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import type {
+  BuildPlan,
+  Manifest,
   B2Config,
   B2State,
   B2TestReport,
@@ -20,10 +22,13 @@ export const api = {
   newApp: (repo: string) => invoke<TrackedApp>("new_app", { repo }),
   previewApp: (app: TrackedApp) => invoke<Preview | null>("preview_app", { app }),
   detectInstalled: (app: TrackedApp) => invoke<string | null>("detect_installed", { app }),
+  getManifests: () => invoke<Record<string, Manifest>>("get_manifests"),
+  prepareSourceBuild: (appId: string) => invoke<BuildPlan>("prepare_source_build", { appId }),
   getStatus: () => invoke<Status>("get_status"),
   checkNow: () => invoke<Status>("check_now"),
-  installUpdate: (appId: string) => invoke<InstallReport>("install_update", { appId }),
-  installApp: (appId: string) => invoke<InstallReport>("install_app", { appId }),
+  installUpdate: (appId: string, planId: string | null = null) =>
+    invoke<InstallReport>("install_update", { appId, planId }),
+  installApp: (appId: string, planId: string | null = null) => invoke<InstallReport>("install_app", { appId, planId }),
   skipVersion: (appId: string) => invoke<void>("skip_version", { appId }),
   uninstallApp: (appId: string) => invoke<Outcome>("uninstall_app", { appId }),
   exportBackup: () => invoke<string | null>("export_backup"),

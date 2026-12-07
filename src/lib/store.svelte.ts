@@ -1,4 +1,11 @@
-import type { Page, Platform, Settings, Status } from "./types";
+import type { BuildPlan, Manifest, Page, Platform, Settings, Status } from "./types";
+
+/** A source build waiting for the user's decision. */
+export interface BuildConfirmation {
+  appName: string;
+  plan: BuildPlan;
+  resolve: (confirmed: boolean) => void;
+}
 
 export interface InstallProgress {
   stage: "downloading" | "verifying" | "installing" | "done" | "cancelled" | "failed";
@@ -14,6 +21,8 @@ export const store = $state({
   status: null as Status | null,
   platform: null as Platform | null,
   progress: {} as Record<string, InstallProgress>,
+  manifests: {} as Record<string, Manifest>,
+  buildConfirm: null as BuildConfirmation | null,
 });
 
 export function emptyProgress(): InstallProgress {

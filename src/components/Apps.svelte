@@ -2,7 +2,8 @@
   import { api, errorText } from "../lib/api";
   import { emptyProgress, store } from "../lib/store.svelte";
   import type { AppsView, TrackedApp } from "../lib/types";
-  import { installLatest } from "../lib/install";
+  import { installLatest, refreshInstalled } from "../lib/install";
+  import { kindLabel, needsElevation } from "../lib/types";
   import AppEditor from "./AppEditor.svelte";
 
   let repoInput = $state("");
@@ -49,7 +50,7 @@
     else apps.push(app);
     if (!(await persist(apps))) return;
     editing = null;
-    if (install) installLatest(app.id, displayName(app));
+    if (install) installLatest(app, displayName(app));
   }
 
   const displayName = (app: TrackedApp) => app.name || app.repo.split("/")[1];
@@ -75,12 +76,17 @@
   let uninstalling = $state<string | null>(null);
 
   function canUninstall(app: TrackedApp) {
-    return !!app.installed_version && (store.platform?.os === "windows" || !!app.package_name);
+    return (
+      !!store.manifests[app.id] ||
+      (!!app.installed_version && (store.platform?.os === "windows" || !!app.package_name))
+    );
   }
 
   async function uninstall(app: TrackedApp) {
     const name = app.name || app.repo.split("/")[1];
-    if (!confirm(`Uninstall ${name} from this computer? You will be asked for your ${elevation}.`)) return;
+    const m = store.manifests[app.id];
+    const prompt = !m || needsElevation(m.kind) ? ` You will be asked for your ${elevation}.` : "";
+    if (!confirm(`Uninstall ${name} from this computer?${prompt}`)) return;
     error = null;
     delete uninstallResult[app.id];
     // Package manager output arrives as install-progress log events (see App.svelte).
@@ -111,7 +117,7 @@
     uninstalling = null;
     uninstallResult[app.id] = { ok, message, log: store.progress[app.id]?.log ?? [] };
     delete store.progress[app.id];
-    store.settings = await api.getSettings();
+    await refreshInstalled();
     if (ok && confirm(`${message}\n\nAlso stop tracking ${app.repo}? (It has been disabled.)`)) {
       await persist(store.settings!.apps.filter((a) => a.id !== app.id));
       delete uninstallResult[app.id];
@@ -155,7 +161,7 @@
     <input
       type="text"
       style="flex: 1; width: auto"
-      placeholder="owner/name or https://github.com/owner/name/releases/tag/v1.0"
+      placeholder="Repository URL, e.g. https://github.com/owner/name (or owner/name)"
       bind:value={repoInput}
     />
     <button class="primary" type="submit" disabled={adding || !repoInput.trim()}>{adding ? "Looking up…" : "Add"}</button>
@@ -173,6 +179,11 @@
         <span class="muted small">{app.repo}</span>
         <div class="muted small">
           Installed: {app.installed_version ?? "unknown"}
+          {#if store.manifests[app.id]}
+            {@const m = store.manifests[app.id]}
+            · {m.source_build ? `built from source (${m.source_build})` : kindLabel(m.kind)}
+            {#if m.commands.length} · <code>{m.commands.join(" ")}</code>{/if}
+          {/if}
           {#if app.include_prerelease} · pre-releases{/if}
           {#if app.skipped_version} · skipping {app.skipped_version}{/if}
         </div>
@@ -182,7 +193,7 @@
       {#if canInstall(app) && !running}
         <button
           class="primary"
-          onclick={() => installLatest(app.id, displayName(app))}
+          onclick={() => installLatest(app, displayName(app))}
           disabled={!!store.status?.installing}
           title="Download and install the latest release now"
         >
@@ -204,7 +215,9 @@
       </button>
       {#if removing}
         <div style="flex-basis: 100%">
-          <div class="small">Uninstalling — approve the {elevation} prompt…</div>
+          <div class="small">
+            Uninstalling{!store.manifests[app.id] || needsElevation(store.manifests[app.id].kind) ? ` — approve the ${elevation} prompt` : ""}…
+          </div>
           <progress></progress>
           {#if live?.log.length}<pre class="log">{live.log.join("\n")}</pre>{/if}
         </div>

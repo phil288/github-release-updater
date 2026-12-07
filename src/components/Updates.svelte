@@ -1,8 +1,8 @@
 <script lang="ts">
   import { api, errorText, formatBytes } from "../lib/api";
-  import { trackInstall } from "../lib/install";
+  import { confirmSourceBuild, trackInstall } from "../lib/install";
   import { store, type InstallProgress } from "../lib/store.svelte";
-  import type { CheckResult, UpdateInfo } from "../lib/types";
+  import { kindLabel, needsElevation, type CheckResult, type UpdateInfo } from "../lib/types";
 
   let error = $state<string | null>(null);
   let checking = $state(false);
@@ -26,10 +26,27 @@
     }
   }
 
-  function install(u: UpdateInfo): Promise<InstallProgress["stage"]> {
+  async function install(u: UpdateInfo): Promise<InstallProgress["stage"]> {
     error = null;
+    if (u.source) {
+      // Building runs the repository's code: the user reviews the commands first.
+      const planId = await confirmSourceBuild(u.app_id, u.app_name);
+      if (!planId) return store.progress[u.app_id]?.stage ?? "cancelled";
+      return trackInstall(u.app_id, u.app_name, `Building ${u.app_name} ${u.tag} from source…`, () =>
+        api.installUpdate(u.app_id, planId),
+      );
+    }
     const first = u.asset ? `Downloading ${u.asset.name}…` : `Running install script ${u.install_script}…`;
     return trackInstall(u.app_id, u.app_name, first, () => api.installUpdate(u.app_id));
+  }
+
+  function what(u: UpdateInfo): string {
+    if (u.asset) {
+      const prompt = needsElevation(u.asset_kind) ? "" : " · no password needed";
+      return `${u.asset.name} · ${kindLabel(u.asset_kind)} · ${formatBytes(u.asset.size)}${prompt}`;
+    }
+    if (u.source) return `built from source (${u.source.system.replace("c_make", "CMake")}) at ${u.source.label} — you review the build commands first`;
+    return `install script ${u.install_script}`;
   }
 
   // Installs every pending update one after another (the backend allows only one
@@ -62,9 +79,9 @@
       case "up_to_date": return { text: `Up to date (${r.tag})`, cls: "ok" };
       case "skipped": return { text: `${r.tag} skipped`, cls: "muted" };
       case "available": return { text: `${r.tag} available`, cls: "warn" };
-      case "no_release": return { text: "No published release", cls: "muted" };
+      case "no_release": return { text: "No release, tag or buildable source", cls: "muted" };
       case "no_matching_asset":
-        return { text: `${r.tag}: no matching ${store.platform?.os === "windows" ? ".msi" : ".deb"} asset — set a pattern`, cls: "warn" };
+        return { text: `${r.tag}: nothing installable on ${store.platform?.os === "windows" ? "Windows" : "Ubuntu"} and no buildable source — set a pattern or script`, cls: "warn" };
       case "error": return { text: r.message, cls: "danger-text" };
     }
   }
@@ -118,7 +135,7 @@
       <button class="link" onclick={() => api.openReleasePage(u.html_url)}>Release page</button>
     </div>
     <p class="muted small">
-      {u.asset ? `${u.asset.name} · ${formatBytes(u.asset.size)}` : `install script ${u.install_script}`}{u.published_at ? ` · published ${new Date(u.published_at).toLocaleDateString()}` : ""}
+      {what(u)}{u.published_at ? ` · published ${new Date(u.published_at).toLocaleDateString()}` : ""}
     </p>
     {#if u.intermediate_tags.length}
       <p class="small muted">
@@ -139,7 +156,9 @@
           <div class="small">Verifying checksum…</div>
           <progress></progress>
         {:else if p.stage === "installing"}
-          <div class="small">Installing — approve the {installer} prompt…</div>
+          <div class="small">
+            {#if u.source}Building — this can take a while…{:else if needsElevation(u.asset_kind)}Installing — approve the {installer} prompt…{:else}Installing…{/if}
+          </div>
           <progress></progress>
         {:else if p.message}
           <div class="small" class:ok={p.stage === "done"} class:danger-text={p.stage === "failed"}>{p.message}</div>
@@ -150,7 +169,7 @@
 
     <div class="row" style="margin-top: 10px">
       <button class="primary" onclick={() => install(u)} disabled={updatingAll || !!status?.installing}>
-        {running ? "Installing…" : "Install"}
+        {running ? "Installing…" : u.source ? "Review build…" : "Install"}
       </button>
       <button onclick={() => skip(u)} disabled={running || updatingAll}>Skip this version</button>
     </div>

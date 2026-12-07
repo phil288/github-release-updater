@@ -70,11 +70,21 @@ pub fn normalize_installed(raw: &str) -> String {
     s.to_string()
 }
 
-/// Compares two version strings. Falls back to plain string comparison when
-/// either side does not parse.
+/// Version shown and stored for a release tag: `v1.2.3` → `1.2.3`; tags
+/// that are not versions (`nightly`, `main@1a2b3c4`) are kept as they are.
+pub fn display(tag: &str) -> String {
+    parse_tag(tag)
+        .map(|v| v.to_string())
+        .unwrap_or_else(|| tag.to_string())
+}
+
+/// Compares two version strings. A version ranks above a tag that is not
+/// one (`stable`, `nightly`); two non-versions compare as plain strings.
 pub fn compare(a: &str, b: &str) -> Ordering {
     match (parse_tag(a), parse_tag(b)) {
         (Some(x), Some(y)) => x.cmp_precedence(&y),
+        (Some(_), None) => Ordering::Greater,
+        (None, Some(_)) => Ordering::Less,
         _ => a
             .trim_start_matches(['v', 'V'])
             .cmp(b.trim_start_matches(['v', 'V'])),
@@ -115,6 +125,9 @@ mod tests {
         assert!(is_newer("v1.0.0", Some("1.0.0-rc.1")));
         assert!(!is_newer("v1.0.0-rc.1", Some("1.0.0")));
         assert!(is_newer("v0.1.0", None));
+        // A version beats a non-version tag such as neovim's "stable".
+        assert!(compare("v0.11.5", "stable").is_gt());
+        assert!(compare("nightly", "v0.1.0").is_lt());
     }
 
     #[test]

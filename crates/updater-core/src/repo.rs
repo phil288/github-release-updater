@@ -15,19 +15,25 @@ fn valid_part(s: &str) -> bool {
 /// `git@github.com:owner/name.git` and returns `owner/name`.
 pub fn parse_repo(input: &str) -> Result<String> {
     let err = || Error::InvalidRepo(input.to_string());
-    let mut s = input.trim();
-    for prefix in ["https://", "http://"] {
-        if let Some(rest) = s.strip_prefix(prefix) {
-            s = rest;
+    let trimmed = input.trim();
+    // Scheme and host are case-insensitive; owner and name keep their case.
+    let lower = trimmed.to_ascii_lowercase();
+    let mut skip = 0;
+    for prefix in ["https://", "http://", "ssh://", "git+ssh://", "git://"] {
+        if lower.starts_with(prefix) {
+            skip = prefix.len();
+            break;
         }
     }
-    if let Some(rest) = s.strip_prefix("git@github.com:") {
-        s = rest;
-    } else if let Some(rest) = s.strip_prefix("www.github.com/") {
-        s = rest;
-    } else if let Some(rest) = s.strip_prefix("github.com/") {
-        s = rest;
-    } else if s.contains("://")
+    let mut s = &trimmed[skip..];
+    let host_lower = &lower[skip..];
+    let host_prefix = ["git@github.com:", "git@github.com/", "www.github.com/", "github.com/"]
+        .into_iter()
+        .find(|p| host_lower.starts_with(p));
+    if let Some(p) = host_prefix {
+        s = &s[p.len()..];
+    } else if skip > 0
+        || s.contains("://")
         || s.split('/')
             .next()
             .is_some_and(|h| h.contains('.') && s.matches('/').count() > 1)
@@ -59,6 +65,11 @@ mod tests {
             "github.com/storytold/wordcraft/",
             "git@github.com:storytold/wordcraft.git",
             "https://github.com/storytold/wordcraft?tab=readme",
+            "https://GitHub.com/storytold/wordcraft",
+            "HTTPS://WWW.GITHUB.COM/storytold/wordcraft.git",
+            "ssh://git@github.com/storytold/wordcraft.git",
+            "git://github.com/storytold/wordcraft",
+            "https://github.com/storytold/wordcraft/tree/main/src#readme",
         ] {
             assert_eq!(parse_repo(input).unwrap(), "storytold/wordcraft", "{input}");
         }
@@ -70,6 +81,8 @@ mod tests {
             "",
             "wordcraft",
             "https://gitlab.com/a/b",
+            "https://gitlab.com/a",
+            "ssh://git@gitlab.com/a/b.git",
             "a/b c",
             "../x",
             "a/..",

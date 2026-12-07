@@ -10,6 +10,9 @@ const ALLOWED_HOSTS: &[&str] = &[
     "objects.githubusercontent.com",
     "release-assets.githubusercontent.com",
     "github-releases.githubusercontent.com",
+    // Source archives: api.github.com/repos/o/r/tarball/<ref> redirects to codeload.
+    "api.github.com",
+    "codeload.github.com",
 ];
 
 /// Only HTTPS URLs on GitHub's own download hosts are accepted.
@@ -100,6 +103,97 @@ pub async fn download(
     Ok(())
 }
 
+/// No data for this long aborts the attempt.
+const STALL: std::time::Duration = std::time::Duration::from_secs(60);
+const ATTEMPTS: u32 = 4;
+
+/// Like [`download`], but survives dropped connections: a stalled or broken
+/// transfer is resumed with a `Range` request (up to 4 attempts), and the
+/// result must have `expected_size` bytes when that is known (non-zero).
+pub async fn download_verified(
+    client: &reqwest::Client,
+    url: &str,
+    dest: &Path,
+    expected_size: u64,
+    mut progress: impl FnMut(u64, Option<u64>),
+) -> Result<()> {
+    check_url(url)?;
+    if let Some(dir) = dest.parent() {
+        tokio::fs::create_dir_all(dir).await?;
+    }
+    let part = dest.with_extension("part");
+    let _ = tokio::fs::remove_file(&part).await;
+    let mut done = 0u64;
+    let mut total = (expected_size > 0).then_some(expected_size);
+    let mut last_err = None;
+    for attempt in 0..ATTEMPTS {
+        if attempt > 0 {
+            tokio::time::sleep(std::time::Duration::from_secs(2u64.pow(attempt))).await;
+        }
+        let mut req = client.get(url);
+        if done > 0 {
+            req = req.header(reqwest::header::RANGE, format!("bytes={done}-"));
+        }
+        let resp = match req.send().await.and_then(|r| r.error_for_status()) {
+            Ok(r) => r,
+            Err(e) => {
+                last_err = Some(Error::from(e));
+                continue;
+            }
+        };
+        let resumed = done > 0 && resp.status() == reqwest::StatusCode::PARTIAL_CONTENT;
+        if !resumed {
+            done = 0;
+        }
+        if let Some(len) = resp.content_length() {
+            total = Some(len + done);
+        }
+        let mut file = if resumed {
+            tokio::fs::OpenOptions::new().append(true).open(&part).await?
+        } else {
+            tokio::fs::File::create(&part).await?
+        };
+        progress(done, total);
+        let mut stream = resp.bytes_stream();
+        let mut failed = false;
+        loop {
+            match tokio::time::timeout(STALL, stream.next()).await {
+                Ok(Some(Ok(chunk))) => {
+                    file.write_all(&chunk).await?;
+                    done += chunk.len() as u64;
+                    progress(done, total);
+                }
+                Ok(None) => break,
+                Ok(Some(Err(e))) => {
+                    last_err = Some(e.into());
+                    failed = true;
+                    break;
+                }
+                Err(_) => {
+                    last_err = Some(Error::DownloadRefused("the download stalled".into()));
+                    failed = true;
+                    break;
+                }
+            }
+        }
+        file.flush().await?;
+        drop(file);
+        if failed || total.is_some_and(|t| done < t) {
+            continue;
+        }
+        if expected_size > 0 && done != expected_size {
+            let _ = tokio::fs::remove_file(&part).await;
+            return Err(Error::DownloadRefused(format!(
+                "size mismatch: got {done} bytes, the release lists {expected_size}"
+            )));
+        }
+        tokio::fs::rename(&part, dest).await?;
+        return Ok(());
+    }
+    let _ = tokio::fs::remove_file(&part).await;
+    Err(last_err.unwrap_or_else(|| Error::DownloadRefused("download failed".into())))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -111,6 +205,7 @@ mod tests {
         assert!(check_url("http://github.com/o/r").is_err());
         assert!(check_url("https://evil.com/a.deb").is_err());
         assert!(check_url("https://github.com.evil.com/a.deb").is_err());
+        assert!(check_url("https://codeload.github.com/o/r/legacy.tar.gz/v1").is_ok());
     }
 
     #[test]

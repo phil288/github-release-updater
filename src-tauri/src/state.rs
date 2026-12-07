@@ -20,6 +20,8 @@ pub struct Paths {
     pub b2_key: PathBuf,
     pub cache: PathBuf,
     pub logs: PathBuf,
+    /// One install manifest per app (what each installation put where).
+    pub installs: PathBuf,
 }
 
 impl Paths {
@@ -33,6 +35,7 @@ impl Paths {
             b2_key: config_dir.join("b2-application-key"),
             cache: p.app_cache_dir()?.join("downloads"),
             logs: p.app_log_dir()?,
+            installs: config_dir.join("installs"),
         })
     }
 }
@@ -54,6 +57,9 @@ pub struct AppState {
     pub auto_declined: Mutex<HashMap<Uuid, String>>,
     /// Serialises installs: package managers do not like concurrent runs.
     pub install_lock: tokio::sync::Mutex<()>,
+    /// Source build plans shown to the user, by app. A build runs only with
+    /// the id of the plan the user confirmed.
+    pub plans: Mutex<HashMap<Uuid, updater_core::source::BuildPlan>>,
     /// Wakes the scheduler early (settings changed).
     pub wake: tokio::sync::Notify,
     /// Signals the automatic B2 backup task that the settings were saved.

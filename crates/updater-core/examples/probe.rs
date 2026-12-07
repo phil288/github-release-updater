@@ -2,8 +2,9 @@
 //!
 //!     cargo run -p updater-core --example probe -- storytold/wordcraft [--download]
 //!
-//! Prints the latest release, the asset chosen for this machine and its checksum
-//! source; with `--download` it also downloads and verifies the asset.
+//! Prints the latest release, the asset chosen for this machine (and its
+//! format) and its checksum source, or the source build that would be offered;
+//! with `--download` it also downloads and verifies the asset.
 
 use updater_core::assets::Platform;
 use updater_core::check::{self, CheckResult};
@@ -23,10 +24,26 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("platform: {platform:?}");
     match check::preview(&client, &app, platform).await? {
         None => println!("{}: no release", app.repo),
-        Some(p) => println!(
-            "{}: {} -> {:?} (checksum: {:?})",
-            app.repo, p.tag, p.selected, p.checksum
-        ),
+        Some(p) => {
+            println!(
+                "{}: {} -> {:?} [{:?}{}] (checksum: {:?})",
+                app.repo,
+                p.tag,
+                p.selected,
+                p.selected_kind,
+                if p.user_space { ", user space" } else { "" },
+                p.checksum
+            );
+            if let Some(src) = &p.source {
+                println!(
+                    "  source build: {} at {} (commit {:?}, submodules: {})",
+                    src.system.label(),
+                    src.label,
+                    src.commit,
+                    src.submodules
+                );
+            }
+        }
     }
     let CheckResult::Available(u) = check::check_app(&client, &app, platform).await else {
         return Ok(());
@@ -37,16 +54,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let Some(asset) = &u.asset else {
         return Ok(());
     };
-    let dir = tempfile::tempdir()?;
-    let dest = dir.path().join(download::sanitize_file_name(&asset.name));
-    download::download(
-        &download::download_client()?,
-        &asset.browser_download_url,
-        &dest,
-        |_, _| {},
-    )
-    .await?;
-    let actual = checksum::sha256_file(&dest).await?;
     let expected = match checksum::find_source(asset, &u.release_assets) {
         Some(Source::Digest(h)) => Some(h),
         Some(Source::File(f)) => checksum::expected_from_file(
@@ -54,6 +61,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             &asset.name,
         ),
         None => None,
+    };
+    let dir = tempfile::tempdir()?;
+    let dest = dir.path().join(download::sanitize_file_name(&asset.name));
+    download::download_verified(
+        &download::download_client()?,
+        &asset.browser_download_url,
+        &dest,
+        asset.size,
+        |_, _| {},
+    )
+    .await?;
+    let actual = match &expected {
+        Some(e) => checksum::hash_file_like(&dest, e).await?,
+        None => checksum::sha256_file(&dest).await?,
     };
     println!(
         "downloaded {} ({} bytes)",
